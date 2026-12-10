@@ -215,6 +215,7 @@ See the [Security Documentation](./docs/security.md).
 | `bot_name` | The bot name to respond to in comments | No | `@awsapm` |
 | `target_branch` | The branch to merge PRs into | No | Repository default |
 | `branch_prefix` | Prefix for created branches | No | `awsapm/` |
+| `require_commit_pin_for_forks` | For PRs from forks, require the trigger comment to name the reviewed commit as `commit:<full SHA>`. Without it the code changes are left out. See [docs/security.md](docs/security.md#residual-risk). | No | `false` |
 | `custom_prompt` | Custom instructions for the AI agent | No | - |
 | `cli_tool` | CLI tool to use (`claude_code`) | No | `claude_code` |
 | `output_file` | Path to AI agent execution output file | No | - |

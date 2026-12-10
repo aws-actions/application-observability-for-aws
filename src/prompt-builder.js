@@ -192,6 +192,177 @@ function formatConversationHistory(comments) {
 const MAX_DIFF_FILES = 300;
 
 /**
+ * Resolve the PR head and base SHAs that the authorizing event refers to.
+ *
+ * Returns `{ headSha, baseSha }`, or null when there is no PR context or no
+ * head can be trusted (callers must then omit the diff: fail closed).
+ *
+ *  - `pull_request_review_comment` (and any event carrying `pull_request`): the
+ *    SHAs come straight from the immutable webhook payload. No live read.
+ *  - `issue_comment` on a PR: the payload has no head SHA, so it is read live.
+ *    A fork author can push between the maintainer's comment and that read, and
+ *    the commit's own date cannot be used to detect it because the committer
+ *    sets it. The PR's `updated_at` is set by GitHub instead: a new comment sets
+ *    it to exactly that comment's `created_at`, and any later push (or comment,
+ *    or edit) moves it forward. So the live head is only trusted while
+ *    `updated_at` is not later than the authorizing comment.
+ *
+ * Call this before the action itself writes to the PR (reaction, tracking
+ * comment), because those writes also move `updated_at`. init.js does so and
+ * passes the result to createGeneralPrompt.
+ *
+ * Any activity on the PR between the comment and this read (another bot
+ * comment, a label, a body edit) also moves `updated_at`, so the diff is
+ * omitted and the maintainer has to re-trigger. That is the fail-closed
+ * direction. `updated_at` has one-second resolution, so a push landing in the
+ * same second as the authorizing comment is not detected.
+ */
+/**
+ * The commit a maintainer named in the trigger comment with `commit:<sha>`.
+ *
+ * Only a full SHA (40 hex characters, or 64 for SHA-256 repositories) counts.
+ * A short prefix is not safe: the PR author wrote the commit the maintainer
+ * reviewed, knows its prefix in advance, and can generate a different commit
+ * with the same 7 or 12 leading characters. Returns { sha }, { invalid: true }
+ * for a `commit:` token that is not a full SHA, or null when there is none.
+ */
+function parseCommitPin(text) {
+  const match = /(?:^|[\s`(])commit:([0-9a-f]+)(?=[\s`.,;)]|$)/i.exec(text || '');
+  if (!match) return null;
+  const sha = match[1].toLowerCase();
+  return sha.length === 40 || sha.length === 64 ? { sha } : { invalid: true };
+}
+
+async function resolvePRHead(context, githubToken, options = {}) {
+  const directPR = context.payload.pull_request;
+  const issuePR = context.payload.issue?.pull_request;
+
+  if (directPR) {
+    // A review comment is attached to the commit the reviewer was looking at
+    // (`comment.commit_id`). That is the snapshot they authorized, which can be
+    // older than the PR head at event time, so prefer it.
+    const reviewedSha = context.eventName === 'pull_request_review_comment'
+      ? context.payload.comment?.commit_id
+      : null;
+    const headSha = reviewedSha || directPR.head?.sha;
+    const baseSha = directPR.base?.sha;
+    if (headSha && baseSha) {
+      return { headSha, baseSha };
+    }
+  }
+
+  const prNumber = directPR?.number || (issuePR ? context.payload.issue.number : null);
+  if (!prNumber) {
+    return null;
+  }
+
+  if (!githubToken) {
+    return omitDiff('unavailable', 'No GitHub token provided to resolve the PR head');
+  }
+
+  // The time the maintainer authorized this run. For an edited comment that is
+  // the edit, not the original post.
+  const comment = context.payload.comment;
+  const authorizedAt = comment?.updated_at || comment?.created_at;
+  if (!isValidCutoff(authorizedAt)) {
+    return omitDiff('unavailable', `No valid authorization timestamp for ${context.eventName}`);
+  }
+
+  try {
+    const github = require('@actions/github');
+    const octokit = github.getOctokit(githubToken);
+    const { data: pr } = await octokit.rest.pulls.get({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      pull_number: prNumber,
+    });
+
+    const headSha = pr.head?.sha;
+    const baseSha = pr.base?.sha;
+    if (!headSha || !baseSha) {
+      return omitDiff('unavailable', `Could not resolve PR #${prNumber} head/base SHA`);
+    }
+
+    // A commit named by the maintainer is the snapshot they authorized. Review
+    // exactly that commit; later pushes and other activity do not matter.
+    const pin = parseCommitPin(comment?.body);
+    if (pin?.invalid) {
+      return omitDiff('pin_invalid', `PR #${prNumber}: commit: needs a full commit SHA`);
+    }
+    if (pin?.sha) {
+      return {
+        headSha: pin.sha,
+        baseSha,
+        pinned: true,
+        newerHeadSha: pin.sha === headSha.toLowerCase() ? null : headSha,
+      };
+    }
+
+    const fromFork = !pr.head?.repo || pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`;
+    if (options.requirePinForForks && fromFork) {
+      return omitDiff('pin_required', `PR #${prNumber} is from a fork and no commit was named`);
+    }
+
+    if (!isValidCutoff(pr.updated_at)) {
+      return omitDiff('unavailable', `PR #${prNumber} has no valid updated_at`);
+    }
+
+    if (new Date(pr.updated_at).getTime() > new Date(authorizedAt).getTime()) {
+      return omitDiff(
+        'changed',
+        `PR #${prNumber} changed after the authorizing comment (updated_at ${pr.updated_at} > ${authorizedAt})`,
+        headSha
+      );
+    }
+
+    return { headSha, baseSha };
+  } catch (error) {
+    return omitDiff('unavailable', `Could not resolve PR #${prNumber} head: ${error.message}`);
+  }
+}
+
+/**
+ * Result for "this run will not include the PR diff". Carries the reason so the
+ * tracking comment and the prompt can say so, instead of the agent silently
+ * reviewing a PR without its code. `reason` is 'changed' when the PR moved after
+ * authorization (re-triggering fixes it) or 'unavailable' otherwise.
+ */
+function omitDiff(reason, detail, currentHeadSha = null) {
+  core.warning(`${detail}; omitting the PR diff.${reason === 'changed' ? ' Re-trigger to review it.' : ''}`);
+  return { omitted: true, reason, currentHeadSha };
+}
+
+/**
+ * One line for the tracking comment about the PR diff, or '' when there is
+ * nothing to say. Written for the maintainer who triggered the run.
+ */
+function describeDiffNote(head) {
+  const short = sha => `\`${sha.substring(0, 7)}\``;
+  if (head?.pinned) {
+    return head.newerHeadSha
+      ? `ℹ️ Reviewing commit ${short(head.headSha)}, the one you named. The PR has newer commits that are not included.`
+      : '';
+  }
+  if (!head?.omitted) return '';
+  switch (head.reason) {
+    case 'changed': {
+      const now = head.currentHeadSha ? ` (head is now ${short(head.currentHeadSha)})` : '';
+      return `⚠️ This PR changed after your request${now}, so its code changes are not included in this run. ` +
+        `Comment again to review them.`;
+    }
+    case 'pin_required':
+      return '⚠️ For pull requests from forks, this repository requires you to name the commit you reviewed, ' +
+        'so the code changes are not included in this run. Comment again with `commit:<full SHA>`, ' +
+        'copied from the commit you reviewed in the PR\'s Commits tab.';
+    case 'pin_invalid':
+      return '⚠️ `commit:` needs the full 40-character commit SHA, so the code changes are not included in this run. ' +
+        'Comment again with the full SHA.';
+    default:
+      return '⚠️ The code changes of this PR could not be loaded, so they are not included in this run.';
+  }
+}
+
+/**
  * Get PR changed files if this is a PR context.
  *
  * The diff is untrusted, attacker-mutable state in exactly the same way live
@@ -204,9 +375,15 @@ const MAX_DIFF_FILES = 300;
  *    webhook payload, so `pull_request.head.sha` is an immutable snapshot and no
  *    live read is needed. This is the only trigger with no exposure window.
  *  - `issue_comment` on a PR carries no head SHA, so it is resolved once and
- *    every subsequent read is pinned to it. That leaves a residual window between
- *    authorization and this resolution which cannot be closed from inside the
- *    action; the SHA is surfaced in the prompt so the snapshot is auditable.
+ *    every subsequent read is pinned to it. The resolution is rejected if the PR
+ *    changed after the authorizing comment, using GitHub's server-set
+ *    `updated_at` (see resolvePRHead). The SHA is surfaced in the prompt so the
+ *    snapshot is auditable.
+ *
+ * `pinnedHead` is the result of resolvePRHead taken earlier, before the action
+ * wrote to the PR. When it is undefined the head is resolved here; for
+ * `issue_comment` that read comes after the tracking comment, which moves
+ * `updated_at`, so the diff is omitted (fail closed).
  *
  * (`getEventTriggerTime` also handles `pull_request_review`, but `init.js` never
  * sets a trigger for that event, so it does not reach this code today.)
@@ -222,7 +399,7 @@ const MAX_DIFF_FILES = 300;
  *
  * Returns null when there is no PR context or no trustworthy diff to report.
  */
-async function fetchPRDiffContext(context, githubToken) {
+async function fetchPRDiffContext(context, githubToken, pinnedHead) {
   // Check for PR context in different event types
   const directPR = context.payload.pull_request;
   const issuePR = context.payload.issue?.pull_request;
@@ -258,28 +435,20 @@ async function fetchPRDiffContext(context, githubToken) {
     const owner = context.repo.owner;
     const repo = context.repo.repo;
 
-    // Prefer the webhook snapshot; fall back to one live read for issue_comment.
-    let headSha = directPR?.head?.sha;
-    let baseSha = directPR?.base?.sha;
-
-    if (!headSha || !baseSha) {
-      const { data: pr } = await octokit.rest.pulls.get({
-        owner,
-        repo,
-        pull_number: prNumber,
-      });
-      headSha = headSha || pr.head?.sha;
-      baseSha = baseSha || pr.base?.sha;
-    }
-
-    if (!headSha || !baseSha) {
-      core.warning(`Could not resolve PR #${prNumber} head/base SHA; omitting the PR diff`);
+    // Webhook snapshot when the payload has one; otherwise the live head, accepted
+    // only if the PR has not changed since the authorizing comment.
+    const head = pinnedHead === undefined ? await resolvePRHead(context, githubToken) : pinnedHead;
+    if (!head) {
       return null;
     }
+    if (head.omitted) {
+      return head;
+    }
+    const { headSha, baseSha } = head;
 
     // Best-effort tripwire, NOT a control: git commit dates are author-supplied
     // and trivially forged, so a determined attacker can backdate a late push.
-    // It costs one API call and catches the naive case, and it fails closed.
+    // The control for issue_comment is the updated_at check in resolvePRHead.
     let headCommittedAt = null;
     try {
       const { data: headCommit } = await octokit.rest.repos.getCommit({ owner, repo, ref: headSha });
@@ -288,12 +457,13 @@ async function fetchPRDiffContext(context, githubToken) {
       core.warning(`Could not read head commit ${headSha}: ${commitError.message}`);
     }
 
-    if (headCommittedAt && new Date(headCommittedAt).getTime() >= new Date(triggerTime).getTime()) {
-      core.warning(
+    if (!head.pinned && headCommittedAt && new Date(headCommittedAt).getTime() >= new Date(triggerTime).getTime()) {
+      return omitDiff(
+        'changed',
         `PR #${prNumber} head commit ${headSha.substring(0, 7)} is dated at or after the authorizing ` +
-        `event (${headCommittedAt} >= ${triggerTime}); omitting the PR diff. Re-trigger to review it.`
+        `event (${headCommittedAt} >= ${triggerTime})`,
+        headSha
       );
-      return null;
     }
 
     // Pin the file list to the resolved SHAs. `pulls.listFiles` always returns
@@ -330,17 +500,17 @@ async function fetchPRDiffContext(context, githubToken) {
       );
     }
 
-    return { headSha, baseSha, files, truncated };
+    return { headSha, baseSha, files, truncated, newerHeadSha: head.newerHeadSha || null };
   } catch (error) {
     core.error(`Could not fetch PR changes: ${error.message}`);
-    return null;
+    return { omitted: true, reason: 'unavailable', currentHeadSha: null };
   }
 }
 
 /**
  * Create a general prompt based on GitHub context and repository information
  */
-async function createAWSAPMPrompt(context, repoInfo, userRequest = '', githubToken = null, branchName = null) {
+async function createAWSAPMPrompt(context, repoInfo, userRequest = '', githubToken = null, branchName = null, pinnedPRHead = undefined) {
   const { eventName, payload } = context;
 
   // Detect PR context correctly for different event types
@@ -398,17 +568,31 @@ Topics: ${repoInfo?.topics?.join(', ') || 'None'}`;
   const formattedComments = formatConversationHistory(conversationComments);
 
   // Get PR changes if this is a PR context
-  const prDiff = await fetchPRDiffContext(context, githubToken);
+  const prDiff = await fetchPRDiffContext(context, githubToken, pinnedPRHead);
   const prChanges = prDiff?.files || null;
 
   // Build changed files section for PR reviews. The diff is pinned to a single
   // commit SHA (see fetchPRDiffContext) and the SHA is recorded here so a
   // maintainer can tell exactly which snapshot was analyzed.
   let changedFilesSection = '';
-  if (isPR && prChanges && prChanges.length > 0) {
+  if (isPR && prDiff?.omitted) {
+    // Tell the agent the diff is missing on purpose, so the answer says so
+    // rather than reviewing the PR as if it had no code changes.
+    changedFilesSection = `
+<changed_files>
+The code changes of this PR are intentionally NOT included in this run, ${{
+      changed: 'because the PR changed after the user made this request',
+      pin_required: 'because this repository requires the user to name the reviewed commit for pull requests from forks',
+      pin_invalid: 'because the commit the user named is not a full commit SHA',
+    }[prDiff.reason] || 'because they could not be loaded'}. Do not guess what the changes are.
+Tell the user at the start of your answer that you did not review the code changes${prDiff.reason === 'unavailable'
+      ? '' : ' and that they can comment again to have them reviewed'}.
+</changed_files>`;
+  } else if (isPR && prChanges && prChanges.length > 0) {
     changedFilesSection = `
 <changed_files>
 The following files were changed in this PR, as of commit ${prDiff.headSha} (compared against ${prDiff.baseSha}).
+${prDiff.newerHeadSha ? `NOTE: the PR has newer commits (head ${prDiff.newerHeadSha}) that are not included. Review only the changes shown here.\n` : ''}
 ${prDiff.truncated ? `NOTE: this diff is truncated to the first ${prChanges.length} files; it is not the complete change set.\n` : ''}
 ${prChanges.map(file => `
 **${file.filename}** (${file.status})
@@ -636,5 +820,8 @@ module.exports = {
   filterCommentsByTriggerTime,
   fetchGitHubConversation,
   formatConversationHistory,
-  fetchPRDiffContext
+  fetchPRDiffContext,
+  resolvePRHead,
+  describeDiffNote,
+  parseCommitPin
 };

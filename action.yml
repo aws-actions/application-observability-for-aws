@@ -20,6 +20,10 @@ inputs:
     description: "Comma-separated list of GitHub usernames allowed to use this action even without write access. Empty string (default) means only users with write/admin access can use it. The single value '*' allows ANY user to trigger the action, which removes the trust boundary entirely - see docs/security.md before using it."
     required: false
     default: ""
+  require_commit_pin_for_forks:
+    description: "When 'true', a trigger comment on a pull request from a fork must name the reviewed commit as commit:<full SHA>, or the PR's code changes are left out of the run. Closes the gap between reviewing a fork PR and commenting, during which the PR author can push. See docs/security.md."
+    required: false
+    default: "false"
   github_token:
     description: "GitHub token to use for API calls. If not provided, uses the default GitHub Actions token."
     required: false
@@ -112,6 +116,7 @@ runs:
         BRANCH_PREFIX: ${{ inputs.branch_prefix }}
         OVERRIDE_GITHUB_TOKEN: ${{ inputs.github_token }}
         ALLOWED_NON_WRITE_USERS: ${{ inputs.allowed_non_write_users }}
+        REQUIRE_COMMIT_PIN_FOR_FORKS: ${{ inputs.require_commit_pin_for_forks }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         DEFAULT_WORKFLOW_TOKEN: ${{ github.token }}
         TEST_MODE: ${{ inputs.test_mode }}
