@@ -724,4 +724,91 @@ Line 2`;
       expect(updateCall.body).toContain('...');
     });
   });
+
+  describe('PR head pinning', () => {
+    test('reads the PR head before reacting or posting the tracking comment', async () => {
+      // The reaction and tracking comment move the PR's updated_at, so the head
+      // must be resolved (and checked against updated_at) before either write.
+      mockContext.payload.issue = {
+        number: 7,
+        pull_request: { url: 'https://github.com/test-owner/test-repo/pull/7' }
+      };
+      mockContext.payload.comment.created_at = '2026-12-10T16:45:54Z';
+      mockContext.payload.comment.updated_at = '2026-12-10T16:45:54Z';
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: { head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:45:54Z' }
+      });
+
+      await run();
+
+      const pullsGetOrder = mockOctokit.rest.pulls.get.mock.invocationCallOrder[0];
+      const reactionOrder = mockOctokit.rest.reactions.createForIssueComment.mock.invocationCallOrder[0];
+      const commentOrder = mockOctokit.rest.issues.createComment.mock.invocationCallOrder[0];
+      expect(pullsGetOrder).toBeDefined();
+      expect(pullsGetOrder).toBeLessThan(reactionOrder);
+      expect(pullsGetOrder).toBeLessThan(commentOrder);
+    });
+
+    test('says so in the tracking comment when the PR changed after the request', async () => {
+      mockContext.payload.issue = {
+        number: 7,
+        pull_request: { url: 'https://github.com/test-owner/test-repo/pull/7' }
+      };
+      mockContext.payload.comment.created_at = '2026-12-10T16:45:54Z';
+      mockContext.payload.comment.updated_at = '2026-12-10T16:45:54Z';
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: { head: { sha: 'pushedlater123' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:48:55Z' }
+      });
+
+      await run();
+
+      const body = mockOctokit.rest.issues.createComment.mock.calls[0][0].body;
+      expect(body).toContain('changed after your request');
+      expect(body).toContain('`pushedl`');
+    });
+
+    test('adds no note to the tracking comment when nothing changed', async () => {
+      mockContext.payload.issue = {
+        number: 7,
+        pull_request: { url: 'https://github.com/test-owner/test-repo/pull/7' }
+      };
+      mockContext.payload.comment.created_at = '2026-12-10T16:45:54Z';
+      mockContext.payload.comment.updated_at = '2026-12-10T16:45:54Z';
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: { head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:45:54Z' }
+      });
+
+      await run();
+
+      const body = mockOctokit.rest.issues.createComment.mock.calls[0][0].body;
+      expect(body).not.toContain('⚠️');
+    });
+
+    test('require_commit_pin_for_forks reaches the head check', async () => {
+      process.env.REQUIRE_COMMIT_PIN_FOR_FORKS = 'true';
+      mockContext.payload.issue = {
+        number: 7,
+        pull_request: { url: 'https://github.com/test-owner/test-repo/pull/7' }
+      };
+      mockContext.payload.comment.created_at = '2026-12-10T16:45:54Z';
+      mockContext.payload.comment.updated_at = '2026-12-10T16:45:54Z';
+      mockOctokit.rest.pulls.get.mockResolvedValue({
+        data: {
+          head: { sha: 'h', repo: { full_name: 'outsider/test-repo' } },
+          base: { sha: 'b' },
+          updated_at: '2026-12-10T16:45:54Z'
+        }
+      });
+
+      await run();
+
+      const body = mockOctokit.rest.issues.createComment.mock.calls[0][0].body;
+      expect(body).toContain('name the commit you reviewed');
+    });
+
+    test('does not read the PR for an issue comment on a plain issue', async () => {
+      await run();
+      expect(mockOctokit.rest.pulls.get).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -432,7 +432,9 @@ Line 2 of custom`;
       };
 
       const prompt = await createGeneralPrompt(prContext, mockRepoInfo, 'test', 'test-token');
-      expect(prompt).not.toContain('<changed_files>');
+      // The diff is withheld, and the agent is told so.
+      expect(prompt).toContain('intentionally NOT included');
+      expect(prompt).not.toContain('```diff');
       expect(compareCommits).not.toHaveBeenCalled();
     });
 
@@ -1194,7 +1196,7 @@ Line 2 of custom`;
         rest: {
           pulls: {
             get: jest.fn().mockResolvedValue({
-              data: { head: { sha: 'resolvedhead' }, base: { sha: 'resolvedbase' } }
+              data: { head: { sha: 'resolvedhead' }, base: { sha: 'resolvedbase' }, updated_at: '2025-01-01T00:00:00Z' }
             })
           },
           repos: { getCommit: jest.fn().mockResolvedValue(okCommit), compareCommits }
@@ -1257,7 +1259,9 @@ Line 2 of custom`;
         payload: { ...mockContext.payload, pull_request: { number: 123 } }
       };
 
-      expect(await fetchPRDiffContext(prContext, 'test-token')).toBeNull();
+      expect(await fetchPRDiffContext(prContext, 'test-token')).toEqual(
+        expect.objectContaining({ omitted: true, reason: 'unavailable' })
+      );
     });
 
     test('handles API errors gracefully', async () => {
@@ -1282,7 +1286,8 @@ Line 2 of custom`;
       };
 
       const result = await fetchPRDiffContext(prContext, 'test-token');
-      expect(result).toBeNull();
+      // Reported as withheld, so the tracking comment and prompt can say so.
+      expect(result).toEqual(expect.objectContaining({ omitted: true, reason: 'unavailable' }));
     });
 
     test('detects PR from issue.pull_request field', async () => {
@@ -1291,7 +1296,7 @@ Line 2 of custom`;
         rest: {
           pulls: {
             get: jest.fn().mockResolvedValue({
-              data: { head: { sha: 'h' }, base: { sha: 'b' } }
+              data: { head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2025-01-01T00:00:00Z' }
             })
           },
           repos: {
@@ -1316,6 +1321,289 @@ Line 2 of custom`;
 
       const result = await fetchPRDiffContext(prContext, 'test-token');
       expect(result.files).toEqual([]);
+    });
+
+    test('uses a pinned head without any live PR read', async () => {
+      const github = require('@actions/github');
+      const pullsGet = jest.fn();
+      const compareCommits = jest.fn().mockResolvedValue({ data: { total_commits: 1, files: [] } });
+      github.getOctokit = jest.fn(() => ({
+        rest: {
+          pulls: { get: pullsGet },
+          repos: { getCommit: jest.fn().mockResolvedValue(okCommit), compareCommits }
+        }
+      }));
+
+      const prContext = {
+        ...mockContext,
+        repo: { owner: 'test-owner', repo: 'test-repo' },
+        payload: {
+          ...mockContext.payload,
+          pull_request: null,
+          issue: { number: 123, pull_request: { url: 'https://example.invalid/pull/123' } }
+        }
+      };
+
+      const result = await fetchPRDiffContext(prContext, 'test-token', { headSha: 'pinnedhead', baseSha: 'pinnedbase' });
+      expect(result.headSha).toBe('pinnedhead');
+      expect(pullsGet).not.toHaveBeenCalled();
+      expect(compareCommits).toHaveBeenCalledWith(
+        expect.objectContaining({ base: 'pinnedbase', head: 'pinnedhead' })
+      );
+    });
+
+    test('omits the diff when the pinned head was rejected (null)', async () => {
+      const github = require('@actions/github');
+      const pullsGet = jest.fn();
+      const compareCommits = jest.fn();
+      github.getOctokit = jest.fn(() => ({
+        rest: { pulls: { get: pullsGet }, repos: { getCommit: jest.fn(), compareCommits } }
+      }));
+
+      const prContext = {
+        ...mockContext,
+        repo: { owner: 'test-owner', repo: 'test-repo' },
+        payload: {
+          ...mockContext.payload,
+          pull_request: null,
+          issue: { number: 123, pull_request: { url: 'https://example.invalid/pull/123' } }
+        }
+      };
+
+      expect(await fetchPRDiffContext(prContext, 'test-token', null)).toBeNull();
+      expect(pullsGet).not.toHaveBeenCalled();
+      expect(compareCommits).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resolvePRHead', () => {
+    const { resolvePRHead } = require('../src/prompt-builder');
+
+    const prCommentContext = (comment) => ({
+      ...mockContext,
+      eventName: 'issue_comment',
+      repo: { owner: 'test-owner', repo: 'test-repo' },
+      payload: {
+        ...mockContext.payload,
+        pull_request: null,
+        issue: { number: 42, pull_request: { url: 'https://example.invalid/pull/42' } },
+        comment: { body: '@awsapm review', user: { login: 'maintainer' }, ...comment }
+      }
+    });
+
+    const mockPullsGet = (data) => {
+      const github = require('@actions/github');
+      const get = jest.fn().mockResolvedValue({ data });
+      github.getOctokit = jest.fn(() => ({ rest: { pulls: { get } } }));
+      return get;
+    };
+
+    test('accepts the live head when updated_at equals the authorizing comment time', async () => {
+      // A new comment sets the PR's updated_at to exactly its own created_at.
+      mockPullsGet({ head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:45:54Z' });
+      const result = await resolvePRHead(
+        prCommentContext({ created_at: '2026-12-10T16:45:54Z', updated_at: '2026-12-10T16:45:54Z' }),
+        'test-token'
+      );
+      expect(result).toEqual({ headSha: 'h', baseSha: 'b' });
+    });
+
+    test('rejects a push after the authorizing comment even when the commit is backdated', async () => {
+      // Observed on github.com: a commit with committer date 2020-01-01 pushed at
+      // 16:48:52 moved the PR's updated_at to 16:48:55. The commit date never
+      // enters this check.
+      mockPullsGet({ head: { sha: 'attacker' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:48:55Z' });
+      const result = await resolvePRHead(
+        prCommentContext({ created_at: '2026-12-10T16:45:54Z', updated_at: '2026-12-10T16:45:54Z' }),
+        'test-token'
+      );
+      expect(result).toEqual({ omitted: true, reason: 'changed', currentHeadSha: 'attacker' });
+    });
+
+    test('uses the edit time for an edited trigger comment', async () => {
+      mockPullsGet({ head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2026-12-10T17:00:00Z' });
+      const result = await resolvePRHead(
+        prCommentContext({ created_at: '2026-12-10T16:00:00Z', updated_at: '2026-12-10T17:00:00Z' }),
+        'test-token'
+      );
+      expect(result).toEqual({ headSha: 'h', baseSha: 'b' });
+    });
+
+    test('fails closed when the PR has no valid updated_at', async () => {
+      mockPullsGet({ head: { sha: 'h' }, base: { sha: 'b' } });
+      expect(await resolvePRHead(prCommentContext({ created_at: '2026-12-10T16:00:00Z' }), 'test-token'))
+        .toEqual(expect.objectContaining({ omitted: true, reason: 'unavailable' }));
+    });
+
+    test('fails closed when the comment has no valid timestamp', async () => {
+      const get = mockPullsGet({ head: { sha: 'h' }, base: { sha: 'b' }, updated_at: '2026-12-10T16:00:00Z' });
+      expect(await resolvePRHead(prCommentContext({ created_at: undefined, updated_at: undefined }), 'test-token'))
+        .toEqual(expect.objectContaining({ omitted: true, reason: 'unavailable' }));
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    test('fails closed when the PR read errors', async () => {
+      const github = require('@actions/github');
+      github.getOctokit = jest.fn(() => ({ rest: { pulls: { get: jest.fn().mockRejectedValue(new Error('boom')) } } }));
+      expect(await resolvePRHead(prCommentContext({ created_at: '2026-12-10T16:00:00Z' }), 'test-token'))
+        .toEqual(expect.objectContaining({ omitted: true, reason: 'unavailable' }));
+    });
+
+    test('takes SHAs from the payload when it carries the pull_request object', async () => {
+      const get = mockPullsGet({});
+      const result = await resolvePRHead({
+        ...mockContext,
+        eventName: 'pull_request_review_comment',
+        payload: {
+          ...mockContext.payload,
+          pull_request: { number: 7, head: { sha: 'ph' }, base: { sha: 'pb' } }
+        }
+      }, 'test-token');
+      expect(result).toEqual({ headSha: 'ph', baseSha: 'pb' });
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    test('uses the commit the review comment is attached to', async () => {
+      // A review comment carries commit_id: the commit the reviewer was looking
+      // at, which can be older than the PR head when the event fired.
+      const get = mockPullsGet({});
+      const result = await resolvePRHead({
+        ...mockContext,
+        eventName: 'pull_request_review_comment',
+        payload: {
+          ...mockContext.payload,
+          comment: { body: '@awsapm review', created_at: '2026-12-10T16:00:00Z', commit_id: 'reviewed', user: { login: 'm' } },
+          pull_request: { number: 7, head: { sha: 'newerhead' }, base: { sha: 'pb' } }
+        }
+      }, 'test-token');
+      expect(result).toEqual({ headSha: 'reviewed', baseSha: 'pb' });
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    test('returns null outside a PR', async () => {
+      expect(await resolvePRHead({ ...mockContext, payload: { ...mockContext.payload, pull_request: null } }, 'test-token')).toBeNull();
+    });
+  });
+
+  describe('describeDiffNote', () => {
+    const { describeDiffNote } = require('../src/prompt-builder');
+
+    test('is empty when the diff is included or there is no PR', () => {
+      expect(describeDiffNote({ headSha: 'h', baseSha: 'b' })).toBe('');
+      expect(describeDiffNote(null)).toBe('');
+      expect(describeDiffNote(undefined)).toBe('');
+    });
+
+    test('tells the maintainer the PR changed and to comment again', () => {
+      const note = describeDiffNote({ omitted: true, reason: 'changed', currentHeadSha: 'abcdef1234567' });
+      expect(note).toContain('changed after your request');
+      expect(note).toContain('`abcdef1`');
+      expect(note).toContain('Comment again');
+    });
+
+    test('says the changes could not be loaded otherwise', () => {
+      expect(describeDiffNote({ omitted: true, reason: 'unavailable' })).toContain('could not be loaded');
+    });
+  });
+  describe('commit pin', () => {
+    const { parseCommitPin, resolvePRHead, fetchPRDiffContext, describeDiffNote } = require('../src/prompt-builder');
+    const PIN = '0123456789abcdef0123456789abcdef01234567';
+
+    const prComment = (body, extra = {}) => ({
+      ...mockContext,
+      eventName: 'issue_comment',
+      repo: { owner: 'test-owner', repo: 'test-repo' },
+      payload: {
+        ...mockContext.payload,
+        pull_request: null,
+        issue: { number: 42, pull_request: { url: 'https://example.invalid/pull/42' } },
+        comment: { body, user: { login: 'maintainer' }, created_at: '2026-12-10T16:45:54Z', updated_at: '2026-12-10T16:45:54Z', ...extra }
+      }
+    });
+    const forkPR = (over = {}) => ({
+      head: { sha: 'livehead', repo: { full_name: 'outsider/test-repo' } },
+      base: { sha: 'b' },
+      updated_at: '2026-12-10T16:45:54Z',
+      ...over
+    });
+    const mockGet = (data) => {
+      const github = require('@actions/github');
+      const get = jest.fn().mockResolvedValue({ data });
+      github.getOctokit = jest.fn(() => ({ rest: { pulls: { get } } }));
+      return get;
+    };
+
+    test('parses only a full SHA', () => {
+      expect(parseCommitPin(`@awsapm review commit:${PIN}`)).toEqual({ sha: PIN });
+      expect(parseCommitPin(`@awsapm review commit:${PIN.toUpperCase()}.`)).toEqual({ sha: PIN });
+      expect(parseCommitPin('@awsapm review commit:0123456')).toEqual({ invalid: true });
+      expect(parseCommitPin('@awsapm review this PR')).toBeNull();
+      expect(parseCommitPin(`@awsapm review \`commit:${PIN}\``)).toEqual({ sha: PIN });
+      expect(parseCommitPin(`see mycommit:${PIN}`)).toBeNull();
+    });
+
+    test('reviews the named commit even when the PR changed after the comment', async () => {
+      mockGet(forkPR({ head: { sha: 'pushedlater', repo: { full_name: 'outsider/test-repo' } }, updated_at: '2026-12-10T16:48:55Z' }));
+      const result = await resolvePRHead(prComment(`@awsapm review commit:${PIN}`), 'test-token');
+      expect(result).toEqual({ headSha: PIN, baseSha: 'b', pinned: true, newerHeadSha: 'pushedlater' });
+    });
+
+    test('rejects a short commit prefix', async () => {
+      mockGet(forkPR());
+      const result = await resolvePRHead(prComment('@awsapm review commit:0123456'), 'test-token');
+      expect(result).toEqual(expect.objectContaining({ omitted: true, reason: 'pin_invalid' }));
+    });
+
+    test('requires a pin on fork PRs when the option is on', async () => {
+      mockGet(forkPR());
+      const result = await resolvePRHead(prComment('@awsapm review this PR'), 'test-token', { requirePinForForks: true });
+      expect(result).toEqual(expect.objectContaining({ omitted: true, reason: 'pin_required' }));
+    });
+
+    test('does not require a pin on same-repo PRs', async () => {
+      mockGet(forkPR({ head: { sha: 'samerepo', repo: { full_name: 'test-owner/test-repo' } } }));
+      const result = await resolvePRHead(prComment('@awsapm review this PR'), 'test-token', { requirePinForForks: true });
+      expect(result).toEqual({ headSha: 'samerepo', baseSha: 'b' });
+    });
+
+    test('treats a PR whose fork was deleted as a fork', async () => {
+      mockGet(forkPR({ head: { sha: 'h', repo: null } }));
+      const result = await resolvePRHead(prComment('@awsapm review'), 'test-token', { requirePinForForks: true });
+      expect(result).toEqual(expect.objectContaining({ reason: 'pin_required' }));
+    });
+
+    test('does not require a pin when the option is off', async () => {
+      mockGet(forkPR());
+      const result = await resolvePRHead(prComment('@awsapm review this PR'), 'test-token');
+      expect(result).toEqual({ headSha: 'livehead', baseSha: 'b' });
+    });
+
+    test('a pinned diff skips the commit-date tripwire and notes newer commits', async () => {
+      const github = require('@actions/github');
+      const compareCommits = jest.fn().mockResolvedValue({ data: { files: [] } });
+      github.getOctokit = jest.fn(() => ({
+        rest: {
+          repos: {
+            // Dated after the trigger: would be rejected without the pin.
+            getCommit: jest.fn().mockResolvedValue({ data: { commit: { committer: { date: '2026-12-10T17:00:00Z' } } } }),
+            compareCommits
+          }
+        }
+      }));
+      const result = await fetchPRDiffContext(
+        prComment(`@awsapm review commit:${PIN}`),
+        'test-token',
+        { headSha: PIN, baseSha: 'b', pinned: true, newerHeadSha: 'pushedlater' }
+      );
+      expect(result).toEqual(expect.objectContaining({ headSha: PIN, newerHeadSha: 'pushedlater' }));
+      expect(compareCommits).toHaveBeenCalledWith(expect.objectContaining({ base: 'b', head: PIN }));
+    });
+
+    test('notes in the tracking comment', () => {
+      expect(describeDiffNote({ headSha: PIN, baseSha: 'b', pinned: true, newerHeadSha: 'x1234567' })).toContain('the one you named');
+      expect(describeDiffNote({ headSha: PIN, baseSha: 'b', pinned: true, newerHeadSha: null })).toBe('');
+      expect(describeDiffNote({ omitted: true, reason: 'pin_required' })).toContain('commit:<full SHA>');
+      expect(describeDiffNote({ omitted: true, reason: 'pin_invalid' })).toContain('full 40-character');
     });
   });
 });
