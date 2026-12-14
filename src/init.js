@@ -19,6 +19,7 @@ async function run() {
     const branchPrefix = process.env.BRANCH_PREFIX || 'awsapm/';
     const targetBranch = process.env.TARGET_BRANCH || '';
     const allowedNonWriteUsers = process.env.ALLOWED_NON_WRITE_USERS || '';
+    const requirePinForForks = (process.env.REQUIRE_COMMIT_PIN_FOR_FORKS || '').toLowerCase() === 'true';
     const customPrompt = process.env.CUSTOM_PROMPT || '';
     const testMode = process.env.TEST_MODE || 'false';
 
@@ -118,6 +119,19 @@ async function run() {
       return;
     }
 
+    // Pin the PR head before this action writes anything to the PR. For
+    // issue_comment the head is read live and only trusted if the PR's
+    // server-set updated_at has not moved past the authorizing comment; the
+    // reaction and tracking comment below would move it themselves.
+    let pinnedPRHead;
+    if (isPR && testMode !== 'true') {
+      const { resolvePRHead } = require('./prompt-builder');
+      pinnedPRHead = await resolvePRHead(context, githubToken, { requirePinForForks });
+    }
+    const { describeDiffNote } = require('./prompt-builder');
+    const diffNote = describeDiffNote(pinnedPRHead);
+    const omittedDiffLine = diffNote ? `${diffNote}\n\n` : '';
+
     // Add immediate eye reaction to show the action is triggered
     if (commentId) {
       try {
@@ -188,6 +202,7 @@ async function run() {
             const reinvestigateBody = `🔄 **Application observability for AWS Investigation Re-investigating...**\n\n` +
               `Request updated by @${triggerUsername}.\n\n` +
               `Updated request:\n> ${triggerText.substring(0, 300)}${triggerText.length > 300 ? '...' : ''}\n\n` +
+              omittedDiffLine +
               `⏳ Investigation in progress - [View workflow run](${context.payload.repository.html_url}/actions/runs/${context.runId})`;
 
             await octokit.rest.issues.updateComment({
@@ -203,6 +218,7 @@ async function run() {
         if (!awsapmCommentId) {
           const commentBody = `🔍 **Application observability for AWS Investigation Started**\n\n` +
             `I'm analyzing this ${isPR ? 'PR' : 'issue'}...\n\n` +
+            omittedDiffLine +
             `⏳ Investigation in progress - [View workflow run](${context.payload.repository.html_url}/actions/runs/${context.runId})`;
 
           const comment = await octokit.rest.issues.createComment({
@@ -258,7 +274,7 @@ async function run() {
       const { createGeneralPrompt } = require('./prompt-builder');
 
       try {
-        const finalPrompt = await createGeneralPrompt(context, repoInfo, cleanedUserRequest, githubToken, awsapmBranch);
+        const finalPrompt = await createGeneralPrompt(context, repoInfo, cleanedUserRequest, githubToken, awsapmBranch, pinnedPRHead);
         // Debug logging for prompt content
         core.debug(`Full prompt content:\n${finalPrompt}`);
         fs.writeFileSync(promptFile, finalPrompt);

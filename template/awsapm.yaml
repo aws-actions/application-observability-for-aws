@@ -60,6 +60,10 @@ jobs:
         uses: aws-actions/application-observability-for-aws@v1
         with:
           bot_name: "@awsapm"
+          # For PRs from forks, require the trigger comment to name the commit you
+          # reviewed: "@awsapm review commit:<full SHA>". Closes the window in which
+          # the PR author can push after you review. See docs/security.md.
+          # require_commit_pin_for_forks: "true"
           cli_tool: "claude_code"
 
       # Step 2: Execute investigation with Claude Code
