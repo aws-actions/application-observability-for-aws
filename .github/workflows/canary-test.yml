@@ -39,12 +39,12 @@ jobs:
         uses: anthropics/claude-code-base-action@beta
         with:
           use_bedrock: "true" 
-          model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+          model: "us.anthropic.claude-opus-5-5"
           prompt_file: ${{ steps.prepare.outputs.prompt_file }}
           mcp_config: ${{ steps.prepare.outputs.mcp_config_file }}
           allowed_tools: ${{ steps.prepare.outputs.allowed_tools }}
           claude_env: |
-            ANTHROPIC_SMALL_FAST_MODEL: us.anthropic.claude-haiku-4-5-20251001-v1:0
+            ANTHROPIC_SMALL_FAST_MODEL: us.anthropic.claude-opus-5-5
 
       - name: Upload Claude execution output
         if: always()
